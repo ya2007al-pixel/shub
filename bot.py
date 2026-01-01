@@ -1,114 +1,136 @@
 import asyncio
 import os
 from telethon import TelegramClient, events
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import SessionPasswordNeededError, PhoneCodeExpiredError, PhoneCodeInvalidError
+from flask import Flask
+from threading import Thread
+
+# ==================== 🌐 نظام البقاء حياً (Render) ====================
+app = Flask('')
+
+@app.route('/')
+def home():
+    return "Bot is running!"
+
+def run():
+    app.run(host='0.0.0.0', port=8080)
+
+def keep_alive():
+    t = Thread(target=run)
+    t.start()
 
 # ==================== 🔑 إعداداتك 🔑 ====================
-API_ID = 32315282
-API_HASH = "acdfe0167bd1ca0a8460f08829bc636d"
+API_ID = 33296024
+API_HASH = "2ca6c382c66fa301a67997270836e933"
 BOT_TOKEN = "8498812432:AAGh7AOmkr7zZs-yS8BoqDI7GeZx4DqGOL4"
-# =======================================================
 
-bot = TelegramClient('bot_stream', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-user_sessions = {}
-user_steps = {}
+# ==================== 🤖 إعداد البوت 🤖 ====================
+bot = TelegramClient('bot_session', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
-# للتحكم في عدد التحميلات المتزامنة (استغلال 400 ميجا)
-upload_semaphore = asyncio.Semaphore(10)
+# مخزن الجلسات (لحفظ الكليانت والهاش أثناء التسجيل)
+user_data = {}
 
 async def hyper_transfer(u_client, bot_client, message, chat_id):
-    """تحميل الملف ورفعه فوراً مع معالجة الأخطاء"""
-    async with upload_semaphore:
-        try:
-            # فحص صارم للميديا
-            if not message or not message.media:
-                return
+    """محرك النقل المستقر (تحميل ثم رفع فوري)"""
+    try:
+        if not message or not message.media:
+            return
 
-            print(f"📥 جاري معالجة الرسالة رقم {message.id}...")
+        # فحص إذا كانت ميديا حقيقية وليست رابط ويب
+        if hasattr(message.media, 'webpage'):
+            return
 
-            # التحميل إلى ملف مؤقت (أكثر استقراراً من الرام لتجنب خطأ bytes)
-            path = await u_client.download_media(message)
-            
-            if not path:
-                print(f"❌ فشل تحميل ميديا الرسالة {message.id}")
-                return
-
-            # الرفع للبوت
-            print(f"📤 جاري الرفع...")
+        path = await u_client.download_media(message)
+        if path:
             await bot_client.send_file(
                 chat_id,
                 path,
                 caption=message.text or "",
                 supports_streaming=True
             )
-
-            # حذف الملف فوراً بعد الرفع
             if os.path.exists(path):
                 os.remove(path)
-            
-            print(f"✅ تم نقل الرسالة {message.id} بنجاح.")
-
-        except Exception as e:
-            print(f"⚠️ خطأ في الرسالة {message.id}: {str(e)}")
+    except Exception as e:
+        print(f"⚠️ خطأ في نقل الرسالة {message.id}: {e}")
 
 @bot.on(events.NewMessage(pattern='/start'))
-async def start_handler(event):
+async def start(event):
     uid = event.sender_id
-    if uid in user_sessions:
-        await event.respond("🚀 متصل وجاهز! أرسل رابط القناة.")
-    else:
-        await event.respond("👋 سجل دخولك أولاً.\nأرسل رقمك الآن:")
-        user_steps[uid] = "phone"
+    user_data[uid] = {'step': 'idle'}
+    await event.respond("👋 أهلاً بك في بوت السحب التوربيني!\n\nأرسل رقم هاتفك الآن مع مفتاح الدولة (مثال: +9627XXXXXXXX):")
+    user_data[uid]['step'] = 'phone'
 
 @bot.on(events.NewMessage)
-async def main_handler(event):
+async def handler(event):
     uid = event.sender_id
     text = event.raw_text
+    
+    if uid not in user_data:
+        return
 
-    # --- تسجيل الدخول ---
-    if user_steps.get(uid) == "phone":
-        u_client = TelegramClient(f"user_{uid}", API_ID, API_HASH)
+    # --- الخطوة 1: استلام الرقم وإرسال الكود ---
+    if user_data[uid]['step'] == 'phone' and text.startswith('+'):
+        # إنشاء الكليانت وحفظه في الذاكرة (لضمان عدم تغير الجلسة)
+        u_client = TelegramClient(f"session_{uid}", API_ID, API_HASH)
         await u_client.connect()
         try:
-            hash_code = await u_client.send_code_request(text)
-            user_sessions[uid] = {"client": u_client, "phone": text, "hash": hash_code.phone_code_hash}
-            user_steps[uid] = "code"
-            await event.respond("📩 أرسل الكود:")
-        except Exception as e: await event.respond(f"❌ {e}")
-        return
+            sent_code = await u_client.send_code_request(text)
+            user_data[uid].update({
+                'client': u_client,
+                'phone': text,
+                'hash': sent_code.phone_code_hash,
+                'step': 'code'
+            })
+            await event.respond("📩 وصلك كود من تليجرام، أرسله الآن:")
+        except Exception as e:
+            await event.respond(f"❌ خطأ في إرسال الكود: {e}")
 
-    elif user_steps.get(uid) == "code":
-        data = user_sessions[uid]
-        try:
-            await data["client"].sign_in(data["phone"], text, phone_code_hash=data["hash"])
-            user_steps[uid] = "ready"
-            await event.respond("✅ تم! أرسل الرابط.")
-        except SessionPasswordNeededError:
-            user_steps[uid] = "2fa"
-            await event.respond("🔐 أرسل كلمة السر:")
-        except Exception as e: await event.respond(f"❌ {e}")
-        return
-
-    elif user_steps.get(uid) == "2fa":
-        data = user_sessions[uid]
-        await data["client"].sign_in(password=text)
-        user_steps[uid] = "ready"
-        await event.respond("✅ تم! أرسل الرابط.")
-
-    # --- محرك السحب ---
-    if (text.startswith('https://t.me/') or text.startswith('@')) and uid in user_sessions:
-        u_client = user_sessions[uid]["client"]
-        await event.respond("🌪️ بدأ السحب الصاروخي..")
+    # --- الخطوة 2: استلام الكود وتسجيل الدخول ---
+    elif user_data[uid]['step'] == 'code':
+        u_client = user_data[uid]['client']
+        phone = user_data[uid]['phone']
+        phone_hash = user_data[uid]['hash']
         
-        async for msg in u_client.iter_messages(text, limit=100):
+        try:
+            # تنظيف الكود من أي مسافات
+            clean_code = text.replace(" ", "")
+            await u_client.sign_in(phone, clean_code, phone_code_hash=phone_hash)
+            user_data[uid]['step'] = 'ready'
+            await event.respond("✅ تم تسجيل الدخول بنجاح!\nالآن أرسل رابط القناة المقيدة لبدء السحب.")
+        except SessionPasswordNeededError:
+            user_data[uid]['step'] = '2fa'
+            await event.respond("🔐 الحساب محمي بكلمة سر (التحقق بخطوتين)، أرسلها الآن:")
+        except PhoneCodeExpiredError:
+            await event.respond("❌ الكود انتهت صلاحيته. أرسل /start وابدأ من جديد.")
+        except PhoneCodeInvalidError:
+            await event.respond("❌ الكود خاطئ. تأكد من الكود وأرسله مرة أخرى:")
+        except Exception as e:
+            await event.respond(f"❌ حدث خطأ: {e}")
+
+    # --- الخطوة 3: التحقق بخطوتين (إن وجد) ---
+    elif user_data[uid]['step'] == '2fa':
+        u_client = user_data[uid]['client']
+        try:
+            await u_client.sign_in(password=text)
+            user_data[uid]['step'] = 'ready'
+            await event.respond("✅ تم التحقق بنجاح! أرسل رابط القناة الآن.")
+        except Exception as e:
+            await event.respond(f"❌ كلمة السر خاطئة. حاول مرة أخرى:")
+
+    # --- الخطوة 4: السحب ---
+    elif (text.startswith('https://t.me/') or text.startswith('@')) and user_data[uid]['step'] == 'ready':
+        u_client = user_data[uid]['client']
+        await event.respond("🌪️ جاري بدء السحب الصاروخي... انتظر الفيديوهات.")
+        
+        # جلب آخر 50 رسالة (يمكنك تعديل الرقم)
+        async for msg in u_client.iter_messages(text, limit=50):
             if msg.media:
-                # تشغيل المهمة فوراً دون انتظار
                 asyncio.create_task(hyper_transfer(u_client, bot, msg, uid))
             elif msg.text:
                 await bot.send_message(uid, msg.text)
-            
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
 
 if __name__ == '__main__':
-    print("🚀 المحرك النووي يعمل.. تم حل مشكلة NoneType نهائياً.")
+    keep_alive() # تشغيل سيرفر الويب لمنع Render من إغلاق البوت
+    print("🚀 البوت يعمل الآن بكامل طاقته...")
     bot.run_until_disconnected()
